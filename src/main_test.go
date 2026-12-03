@@ -17,6 +17,59 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("CONNECT_TEST_HELPER") == "1" && filepath.Base(os.Args[0]) == "ssh" {
+		dir := os.Getenv("CONNECT_PROXY_TEST_DIR")
+		socket := ""
+		check := false
+		for i, arg := range os.Args[1:] {
+			if arg == "-S" && i+2 < len(os.Args) {
+				socket = os.Args[i+2]
+			}
+			if arg == "-O" {
+				check = true
+			}
+		}
+		if check {
+			if _, err := os.Stat(socket); err != nil {
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
+		if os.Getenv("CONNECT_SSH_FAIL") == "1" {
+			fmt.Fprintln(os.Stderr, "authentication failed")
+			os.Exit(1)
+		}
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGTERM)
+		args, _ := json.Marshal(os.Args[1:])
+		if os.WriteFile(filepath.Join(dir, "ssh-args"), args, 0600) != nil ||
+			os.WriteFile(filepath.Join(dir, "ssh-running"), nil, 0600) != nil ||
+			os.WriteFile(socket, nil, 0600) != nil {
+			os.Exit(1)
+		}
+		<-signals
+		os.Remove(filepath.Join(dir, "ssh-running"))
+		os.Exit(0)
+	}
+	if os.Getenv("CONNECT_TEST_HELPER") == "1" && filepath.Base(os.Args[0]) == "firefox" {
+		dir := os.Getenv("CONNECT_PROXY_TEST_DIR")
+		args, _ := json.Marshal(os.Args[1:])
+		if len(os.Args) != 5 {
+			os.Exit(1)
+		}
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals, syscall.SIGTERM)
+		prefs, err := os.ReadFile(filepath.Join(os.Args[3], "user.js"))
+		if err != nil || os.WriteFile(filepath.Join(dir, "firefox-prefs"), prefs, 0600) != nil ||
+			os.WriteFile(filepath.Join(dir, "firefox-args"), args, 0600) != nil {
+			os.Exit(1)
+		}
+		if os.Getenv("CONNECT_FIREFOX_EXIT") == "1" {
+			os.Exit(0)
+		}
+		<-signals
+		os.Exit(0)
+	}
 	if filepath.Base(os.Args[0]) == "sudo" && os.Getenv("CONNECT_TEST_HELPER") == "1" {
 		count, err := os.OpenFile(os.Getenv("CONNECT_SUDO_COUNT"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
@@ -194,6 +247,7 @@ func TestSupervisorStopsWhenControlCloses(t *testing.T) {
 	if err := json.NewEncoder(writer).Encode(supervisorRequest{Password: []byte("test-password\n")}); err != nil {
 		t.Fatal(err)
 	}
+
 	line, err := bufio.NewReader(logReader).ReadString('\n')
 	if err != nil || !strings.Contains(line, "VPN_READY") {
 		t.Fatalf("unexpected supervisor output %q: %v", line, err)
@@ -209,4 +263,37 @@ func TestSupervisorStopsWhenControlCloses(t *testing.T) {
 	}
 	logReader.Close()
 	logWriter.Close()
+}
+
+func TestQuitStopsVPNAndProxy(t *testing.T) {
+	a := testApp(t)
+	setupProxyHelpers(t)
+	a.start()
+	if a.process == nil {
+		t.Fatalf("VPN start failed: %s", a.message)
+	}
+	nextEvent(t, a, logEvent)
+	a.proxyHost = "example"
+	a.startProxy()
+	a.handle(nextEvent(t, a, proxyReadyEvent))
+	if a.proxyState != "running" || a.process == nil {
+		t.Fatalf("expected both connections running: proxy=%s, VPN=%v", a.proxyState, a.process)
+	}
+	if a.quit() {
+		t.Fatal("quit returned before connections stopped")
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case e := <-a.events:
+			if a.handle(e) {
+				if a.process != nil || a.proxyStop != nil {
+					t.Fatal("quit returned with active connection")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("connections did not stop: %s", a.message)
+		}
+	}
 }
