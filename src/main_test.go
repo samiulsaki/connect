@@ -77,7 +77,7 @@ func TestMain(m *testing.M) {
 		}
 		_, _ = count.WriteString("sudo\n")
 		count.Close()
-		if len(os.Args) == 5 && os.Args[1] == "-A" && os.Args[3] == "--internal-supervise" {
+		if len(os.Args) == 6 && os.Args[1] == "-A" && os.Args[3] == "--internal-supervise" {
 			if os.Getenv("CONNECT_CLOSE_CONTROL") == "1" {
 				var request supervisorRequest
 				if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
@@ -96,22 +96,49 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(2)
 	}
-	if len(os.Args) == 3 && os.Args[1] == "--internal-supervise" && os.Getenv("CONNECT_TEST_HELPER") == "1" {
-		if err := supervise(os.Args[2], os.Stdin, os.Stdout, os.Stderr); err != nil {
+	if len(os.Args) == 4 && os.Args[1] == "--internal-supervise" && os.Getenv("CONNECT_TEST_HELPER") == "1" {
+		if err := supervise(os.Args[2], os.Args[3], os.Stdin, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		os.Exit(0)
 	}
 	if filepath.Base(os.Args[0]) == "openconnect" && os.Getenv("CONNECT_TEST_HELPER") == "1" {
+		if !strings.Contains(strings.Join(os.Args[1:], " "), "--non-inter") {
+			fmt.Fprintln(os.Stderr, "non-interactive mode not enabled")
+			os.Exit(1)
+		}
 		password, err := io.ReadAll(os.Stdin)
 		if err != nil || string(password) != "test-password\n" {
 			fmt.Fprintln(os.Stderr, "incorrect password input")
 			os.Exit(1)
 		}
+		if path := os.Getenv("CONNECT_CHILD_PID"); path != "" {
+			if err := os.WriteFile(path, []byte(fmt.Sprint(os.Getpid())), 0600); err != nil {
+				os.Exit(1)
+			}
+		}
+		if path := os.Getenv("CONNECT_OVERLAP_LOCK"); path != "" {
+			lock, err := openLock(path, true)
+			if err != nil || lockFile(lock) != nil {
+				os.WriteFile(path+".overlap", nil, 0600)
+				os.Exit(1)
+			}
+			defer lock.Close()
+		}
+		if os.Getenv("CONNECT_DISCONNECT_ONCE") == "1" {
+			marker := filepath.Join(filepath.Dir(os.Getenv("CONNECT_SUDO_COUNT")), "disconnected-once")
+			if _, err := os.Stat(marker); os.IsNotExist(err) {
+				if err := os.WriteFile(marker, nil, 0600); err != nil {
+					os.Exit(1)
+				}
+				fmt.Fprintln(os.Stdout, "Configured as 192.0.2.1")
+				os.Exit(1)
+			}
+		}
 		signals := make(chan os.Signal, 1)
 		signal.Notify(signals, os.Interrupt)
-		fmt.Fprintln(os.Stdout, "VPN_READY")
+		fmt.Fprintln(os.Stdout, "Configured as 192.0.2.1 VPN_READY")
 		<-signals
 		os.Exit(0)
 	}
@@ -145,16 +172,26 @@ func testApp(t *testing.T) *app {
 	if err := screen.Init(); err != nil {
 		t.Fatal(err)
 	}
+	coordDir, err := os.MkdirTemp("/tmp", "connect-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := &app{
 		screen: screen, profileDir: dir, profiles: []string{"work"},
 		events: make(chan appEvent, 128), done: make(chan struct{}),
+		coordinator: coordinator{dir: coordDir},
 	}
 	t.Cleanup(func() {
 		if a.process != nil {
 			_ = a.process.Kill()
 		}
-		close(a.done)
+		select {
+		case <-a.done:
+		default:
+			close(a.done)
+		}
 		screen.Fini()
+		os.RemoveAll(coordDir)
 	})
 	return a
 }
@@ -238,11 +275,16 @@ func TestMissingPasswordAndProfileDiscovery(t *testing.T) {
 
 func TestSupervisorStopsWhenControlCloses(t *testing.T) {
 	a := testApp(t)
+	guard, err := openLock(a.coordinator.guardPath(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard.Close()
 	reader, writer := io.Pipe()
 	logReader, logWriter := io.Pipe()
 	result := make(chan error, 1)
 	go func() {
-		result <- supervise(filepath.Join(a.profileDir, "work.conf"), reader, logWriter, logWriter)
+		result <- supervise(filepath.Join(a.profileDir, "work.conf"), a.coordinator.guardPath(), reader, logWriter, logWriter)
 	}()
 	if err := json.NewEncoder(writer).Encode(supervisorRequest{Password: []byte("test-password\n")}); err != nil {
 		t.Fatal(err)
@@ -295,5 +337,152 @@ func TestQuitStopsVPNAndProxy(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("connections did not stop: %s", a.message)
 		}
+	}
+}
+
+func TestProfileHealth(t *testing.T) {
+	a := testApp(t)
+	passwordPath := filepath.Join(a.profileDir, "work.password")
+	if err := os.Chmod(passwordPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.profileDir, "work.conf"), []byte("# no server\nuser=test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, warnings, err := checkProfile(a.profileDir, "work")
+	if err != nil || len(warnings) != 2 || !strings.Contains(warnings[0], "chmod 600") || !strings.Contains(warnings[1], "No server") {
+		t.Fatalf("unexpected warnings %q, error %v", warnings, err)
+	}
+	if err := os.WriteFile(filepath.Join(a.profileDir, "work.conf"), []byte("config = other.conf\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, warnings, err = checkProfile(a.profileDir, "work")
+	if err != nil || len(warnings) != 1 {
+		t.Fatalf("included config should not report missing server: %q, %v", warnings, err)
+	}
+}
+
+func TestVPNFailureAdvice(t *testing.T) {
+	tests := []struct {
+		log, want string
+		kind      failureKind
+	}{
+		{"Certificate from VPN server failed verification\n    --servercert pin-sha256:abc123+/=\n", "servercert=pin-sha256:abc123+/=", permanentFailure},
+		{"None of the 1 fingerprint(s) specified via --servercert match", "Never replace", permanentFailure},
+		{"User input required in non-interactive mode", "interactive authentication", permanentFailure},
+		{"Authentication failed", "credentials", permanentFailure},
+		{"sudo: a password is required", "SUDO_ASKPASS", permanentFailure},
+		{"getaddrinfo failed for host", "DNS", networkFailure},
+		{"unrecognized error", "OpenConnect log", unknownFailure},
+	}
+	for _, tt := range tests {
+		advice, kind := vpnFailureAdvice(tt.log)
+		if kind != tt.kind || !strings.Contains(advice, tt.want) {
+			t.Errorf("log %q: advice %q, kind %v", tt.log, advice, kind)
+		}
+	}
+}
+
+func TestReconnectOnlyAfterConnectionAndStopsOnPermanentFailure(t *testing.T) {
+	a := testApp(t)
+	a.autoReconnect = true
+	a.runID = 1
+	a.handle(appEvent{kind: exitEvent, id: 1, err: fmt.Errorf("exit")})
+	if a.reconnectPending {
+		t.Fatal("initial failure must not trigger reconnect")
+	}
+	a.handle(appEvent{kind: logEvent, id: 1, text: "Config"})
+	a.handle(appEvent{kind: logEvent, id: 1, text: "ured as 192.0.2.1\n"})
+	a.handle(appEvent{kind: exitEvent, id: 1, err: fmt.Errorf("exit")})
+	if !a.reconnectPending || a.reconnectAttempts != 1 {
+		t.Fatalf("expected reconnect after loss: pending=%v, attempts=%d", a.reconnectPending, a.reconnectAttempts)
+	}
+	a.cancelReconnect()
+	a.handle(appEvent{kind: reconnectEvent, id: 1})
+	if a.process != nil || a.reconnectPending {
+		t.Fatal("cancelled retry restarted the VPN")
+	}
+	a.vpnConnected = true
+	a.log = "Server certificate verify failed"
+	a.handle(appEvent{kind: exitEvent, id: a.runID, err: fmt.Errorf("exit")})
+	if a.reconnectPending || !strings.Contains(a.log, "Never replace") {
+		t.Fatal("certificate failure should stop retries and show guidance")
+	}
+}
+
+func TestReconnectLimitAndManualStop(t *testing.T) {
+	a := testApp(t)
+	a.autoReconnect = true
+	a.runID = 1
+	a.reconnectAttempts = 2
+	a.log = "network is unreachable"
+	a.handle(appEvent{kind: exitEvent, id: 1, err: fmt.Errorf("exit")})
+	if !a.reconnectPending || a.reconnectAttempts != 3 {
+		t.Fatalf("expected third retry: %s", a.message)
+	}
+	a.reconnectPending = false
+	a.handle(appEvent{kind: exitEvent, id: 1, err: fmt.Errorf("exit")})
+	if a.reconnectPending || !strings.Contains(a.message, "See log") {
+		t.Fatalf("retry limit not enforced: %s", a.message)
+	}
+	a.vpnConnected = true
+	a.disconnectRequested = true
+	a.handle(appEvent{kind: exitEvent, id: 1, err: fmt.Errorf("exit")})
+	if a.reconnectPending {
+		t.Fatal("manual stop triggered reconnect")
+	}
+}
+
+func TestReconnectAfterUnexpectedSuccessfulExit(t *testing.T) {
+	a := testApp(t)
+	a.autoReconnect = true
+	a.vpnConnected = true
+	a.handle(appEvent{kind: exitEvent})
+	if !a.reconnectPending {
+		t.Fatal("unexpected clean exit should schedule a reconnect")
+	}
+	a.cancelReconnect()
+}
+
+func TestReconnectStartsNewSupervisor(t *testing.T) {
+	a := testApp(t)
+	t.Setenv("CONNECT_DISCONNECT_ONCE", "1")
+	a.autoReconnect = true
+	a.start()
+	for !a.reconnectPending {
+		select {
+		case e := <-a.events:
+			a.handle(e)
+		case <-time.After(5 * time.Second):
+			t.Fatal("VPN did not schedule reconnect")
+		}
+	}
+	id := a.runID
+	a.handle(appEvent{kind: reconnectEvent, id: id})
+	if a.process == nil || a.runID == id {
+		t.Fatal("reconnect did not start a new supervisor")
+	}
+	nextEvent(t, a, logEvent)
+	a.stop(true)
+	for {
+		select {
+		case e := <-a.events:
+			if a.handle(e) {
+				count, err := os.ReadFile(filepath.Join(a.profileDir, "sudo-count"))
+				if err != nil || string(count) != "sudo\nsudo\n" {
+					t.Fatalf("expected two supervisor starts, got %q: %v", count, err)
+				}
+				return
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("reconnected VPN did not stop")
+		}
+	}
+}
+
+func TestWrappedLines(t *testing.T) {
+	lines := wrappedLines("abcdef\nåbc", 3)
+	if strings.Join(lines, "|") != "abc|def|åbc" {
+		t.Fatalf("unexpected wrapped lines: %q", lines)
 	}
 }

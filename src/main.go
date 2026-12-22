@@ -30,38 +30,56 @@ const (
 	proxyLogEvent
 	proxyReadyEvent
 	proxyExitEvent
+	reconnectEvent
+	remoteStopEvent
+	sharedStatusEvent
+	switchReadyEvent
 )
 
 type appEvent struct {
-	kind eventKind
-	id   int
-	text string
-	err  error
+	kind   eventKind
+	id     int
+	text   string
+	err    error
+	status vpnStatus
 }
 
 type app struct {
-	screen     tcell.Screen
-	profileDir string
-	profiles   []string
-	selected   int
-	process    *os.Process
-	control    chan struct{}
-	runID      int
-	activeName string
-	stopping   bool
-	quitting   bool
-	message    string
-	log        string
-	events     chan appEvent
-	done       chan struct{}
-	tab        int
-	proxyStop  chan struct{}
-	proxyID    int
-	proxyState string
-	proxyLog   string
-	proxyHost  string
-	proxyURL   string
-	proxyForm  int
+	screen              tcell.Screen
+	profileDir          string
+	profiles            []string
+	selected            int
+	process             *os.Process
+	control             chan struct{}
+	runID               int
+	activeName          string
+	stopping            bool
+	disconnectRequested bool
+	quitting            bool
+	message             string
+	log                 string
+	events              chan appEvent
+	done                chan struct{}
+	tab                 int
+	proxyStop           chan struct{}
+	proxyID             int
+	proxyState          string
+	proxyLog            string
+	proxyHost           string
+	proxyURL            string
+	proxyForm           int
+	autoReconnect       bool
+	reconnectPending    bool
+	reconnectAttempts   int
+	vpnConnected        bool
+	logScroll           int
+	coordinator         coordinator
+	owner               *vpnOwner
+	shared              vpnStatus
+	switchTarget        string
+	switchSession       vpnStatus
+	switching           bool
+	readyTarget         string
 }
 
 func discoverProfiles(dir string) ([]string, error) {
@@ -138,6 +156,10 @@ func (a *app) stopProxy() {
 }
 
 func (a *app) quit() bool {
+	a.switching = false
+	a.switchTarget = ""
+	a.readyTarget = ""
+	a.cancelReconnect()
 	if a.process == nil && a.proxyStop == nil {
 		return true
 	}
@@ -155,23 +177,32 @@ func (a *app) start() {
 		return
 	}
 	name := a.profiles[a.selected]
-	password, err := os.ReadFile(filepath.Join(a.profileDir, name+".password"))
+	password, warnings, err := checkProfile(a.profileDir, name)
+	if err != nil {
+		a.message = fmt.Sprintf("Cannot start %s: %v", name, err)
+		return
+	}
+	a.runID++
+	id := a.runID
+	owner, err := a.coordinator.claim(name, func() {
+		a.emit(appEvent{kind: remoteStopEvent, id: id})
+	})
 	if err != nil {
 		a.message = fmt.Sprintf("Cannot start %s: %v", name, err)
 		return
 	}
 	executable, err := os.Executable()
 	if err != nil {
+		owner.close()
 		a.message = fmt.Sprintf("Cannot locate connect executable: %v", err)
 		return
 	}
 
-	a.runID++
-	id := a.runID
 	cmd := exec.Command("sudo", "-A", executable, "--internal-supervise",
-		filepath.Join(a.profileDir, name+".conf"))
+		filepath.Join(a.profileDir, name+".conf"), a.coordinator.guardPath())
 	input, err := cmd.StdinPipe()
 	if err != nil {
+		owner.close()
 		a.message = fmt.Sprintf("Cannot create control pipe: %v", err)
 		return
 	}
@@ -180,17 +211,26 @@ func (a *app) start() {
 	cmd.Stderr = writer
 	if err := cmd.Start(); err != nil {
 		input.Close()
+		owner.close()
 		a.message = fmt.Sprintf("Cannot start %s: %v", name, err)
 		return
 	}
 	control := make(chan struct{}, 1)
 	sessionDone := make(chan struct{})
 	a.control = control
+	a.owner = owner
+	a.shared = owner.snapshot()
 	a.process = cmd.Process
 	a.activeName = name
 	a.stopping = false
+	a.disconnectRequested = false
 	a.quitting = false
 	a.log = ""
+	a.logScroll = 0
+	for _, warning := range warnings {
+		a.log += "Profile warning: " + warning + "\n"
+	}
+	a.vpnConnected = false
 	a.message = fmt.Sprintf("Starting %s (PID %d)", name, cmd.Process.Pid)
 	go func() {
 		encoder := json.NewEncoder(input)
@@ -214,8 +254,30 @@ func (a *app) start() {
 		err := cmd.Wait()
 		close(sessionDone)
 		input.Close()
+		if closeErr := owner.close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("release connection ownership: %w", closeErr))
+		}
 		a.emit(appEvent{kind: exitEvent, id: id, err: err})
 	}()
+}
+
+func (a *app) cancelReconnect() {
+	if a.reconnectPending {
+		a.reconnectPending = false
+		a.runID++
+	}
+	a.reconnectAttempts = 0
+}
+
+func (a *app) startProfile(target string) {
+	for i, name := range a.profiles {
+		if name == target {
+			a.selected = i
+			a.start()
+			return
+		}
+	}
+	a.message = "Cannot start profile: " + target + " is no longer available."
 }
 
 func (a *app) stop(quit bool) {
@@ -229,27 +291,136 @@ func (a *app) stop(quit bool) {
 		return
 	}
 	a.stopping = true
+	a.disconnectRequested = true
+	if a.owner != nil {
+		a.owner.setState("stopping")
+	}
 	a.quitting = quit
 	a.message = "Requesting disconnect..."
 	select {
 	case a.control <- struct{}{}:
 	default:
 		a.stopping = false
+		a.disconnectRequested = false
+		if a.owner != nil {
+			a.owner.stopFailed(a.vpnConnected)
+		}
 		a.quitting = false
 		a.message = "Disconnect request is already pending."
 	}
+}
+
+func (a *app) activateSelected(stopCurrent bool) {
+	if len(a.profiles) == 0 {
+		a.message = "No VPN profiles found in " + a.profileDir
+		return
+	}
+	if a.switching {
+		a.message = "A profile switch is already in progress."
+		return
+	}
+	status, err := a.coordinator.status()
+	if err != nil {
+		a.message = "Cannot check VPN status: " + err.Error()
+		return
+	}
+	a.shared = status
+	target := a.profiles[a.selected]
+	if status.ID == "" {
+		if a.process != nil {
+			a.message = "Waiting for the previous VPN process to exit."
+			return
+		}
+		a.reconnectAttempts = 0
+		a.start()
+		return
+	}
+	if status.Profile == target {
+		if !stopCurrent {
+			a.message = target + " is already " + status.State + " in another terminal."
+			return
+		}
+		if a.process != nil && a.owner != nil && a.owner.snapshot().ID == status.ID {
+			a.stop(false)
+			return
+		}
+		go func() {
+			_, err := a.coordinator.request(coordinationRequest{Action: "stop", ID: status.ID})
+			a.emit(appEvent{kind: switchReadyEvent, err: err})
+		}()
+		a.message = "Requesting disconnect in the owning terminal..."
+		return
+	}
+	if _, _, err := checkProfile(a.profileDir, target); err != nil {
+		a.message = fmt.Sprintf("Cannot switch to %s: %v", target, err)
+		return
+	}
+	a.switchTarget = target
+	a.switchSession = status
+	a.message = fmt.Sprintf("Switch from %s to %s? [y/N]", status.Profile, target)
+}
+
+func (a *app) confirmSwitch() {
+	target, old := a.switchTarget, a.switchSession
+	a.switchTarget = ""
+	a.switching = true
+	a.message = "Stopping " + old.Profile + " before switching to " + target + "..."
+	go func() {
+		_, err := a.coordinator.request(coordinationRequest{Action: "stop", ID: old.ID})
+		if err != nil {
+			a.emit(appEvent{kind: switchReadyEvent, text: target, err: err})
+			return
+		}
+		deadline := time.NewTimer(15 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-a.done:
+				return
+			case <-deadline.C:
+				a.emit(appEvent{kind: switchReadyEvent, text: target, err: errors.New("timed out waiting for the previous VPN to stop")})
+				return
+			case <-ticker.C:
+				status, err := a.coordinator.status()
+				if err != nil {
+					continue
+				}
+				if status.ID == "" {
+					a.emit(appEvent{kind: switchReadyEvent, text: target})
+					return
+				}
+				if status.ID != old.ID {
+					a.emit(appEvent{kind: switchReadyEvent, text: target, err: errors.New("another VPN session started; select the profile again")})
+					return
+				}
+				if status.State != "stopping" {
+					a.emit(appEvent{kind: switchReadyEvent, text: target, err: errors.New("the previous VPN did not stop")})
+					return
+				}
+			}
+		}
+	}()
 }
 
 func (a *app) handle(e appEvent) bool {
 	if (e.kind == proxyLogEvent || e.kind == proxyReadyEvent || e.kind == proxyExitEvent) && e.id != a.proxyID {
 		return false
 	}
-	if e.kind != signalEvent && e.kind != proxyLogEvent && e.kind != proxyReadyEvent && e.kind != proxyExitEvent && e.id != a.runID {
+	if e.kind != signalEvent && e.kind != proxyLogEvent && e.kind != proxyReadyEvent && e.kind != proxyExitEvent && e.kind != sharedStatusEvent && e.kind != switchReadyEvent && e.id != a.runID {
 		return false
 	}
 	switch e.kind {
 	case logEvent:
 		a.log += e.text
+		if strings.Contains(a.log, "Configured as ") {
+			a.vpnConnected = true
+			a.reconnectAttempts = 0
+			if a.owner != nil {
+				a.owner.setState("connected")
+			}
+		}
 		if len(a.log) > 16000 {
 			a.log = a.log[len(a.log)-16000:]
 			for len(a.log) > 0 && !utf8.RuneStart(a.log[0]) {
@@ -257,16 +428,84 @@ func (a *app) handle(e appEvent) bool {
 			}
 		}
 	case exitEvent:
+		wasStopping := a.disconnectRequested || a.quitting
 		a.process = nil
 		a.control = nil
+		a.owner = nil
 		a.stopping = false
-		if e.err != nil {
+		if !wasStopping {
+			advice, failure := vpnFailureAdvice(a.log)
+			if a.autoReconnect && a.reconnectAttempts < 3 && failure != permanentFailure && (a.vpnConnected || a.reconnectAttempts > 0 && failure == networkFailure) {
+				a.reconnectAttempts++
+				a.reconnectPending = true
+				id := a.runID
+				delay := time.Duration(a.reconnectAttempts*5) * time.Second
+				a.message = fmt.Sprintf("Connection lost; retry %d/3 in %s. Press r to cancel.", a.reconnectAttempts, delay)
+				time.AfterFunc(delay, func() { a.emit(appEvent{kind: reconnectEvent, id: id}) })
+			} else {
+				if e.err != nil {
+					a.message = fmt.Sprintf("OpenConnect exited: %v. See log for guidance.", e.err)
+					a.log += "\n" + advice + "\n"
+				} else {
+					a.message = "OpenConnect exited unexpectedly."
+				}
+				a.reconnectAttempts = 0
+			}
+		} else if e.err != nil {
 			a.message = fmt.Sprintf("OpenConnect exited: %v", e.err)
+			a.reconnectAttempts = 0
 		} else {
 			a.message = "OpenConnect exited."
+			a.reconnectAttempts = 0
 		}
 		if a.quitting && a.proxyStop == nil {
 			return true
+		}
+		if a.readyTarget != "" && !a.quitting {
+			target := a.readyTarget
+			a.readyTarget = ""
+			a.startProfile(target)
+		}
+	case reconnectEvent:
+		if a.reconnectPending && a.autoReconnect && a.process == nil {
+			a.reconnectPending = false
+			a.startProfile(a.activeName)
+		}
+	case remoteStopEvent:
+		a.cancelReconnect()
+		a.stop(false)
+	case sharedStatusEvent:
+		if e.err != nil {
+			a.shared = vpnStatus{State: "unknown"}
+			a.message = "VPN status unavailable: " + e.err.Error()
+		} else {
+			if strings.HasPrefix(a.message, "VPN status unavailable: ") {
+				a.message = "VPN status is available."
+			}
+			a.shared = e.status
+		}
+	case switchReadyEvent:
+		if e.text == "" {
+			if e.err != nil {
+				a.message = "Disconnect failed: " + e.err.Error()
+			} else {
+				a.message = "Disconnect requested in the owning terminal."
+			}
+			break
+		}
+		if !a.switching {
+			break
+		}
+		a.switching = false
+		if e.err != nil {
+			a.message = "Profile switch failed: " + e.err.Error()
+			break
+		}
+		if a.process != nil {
+			a.readyTarget = e.text
+			a.message = "Waiting for the previous VPN process to exit."
+		} else {
+			a.startProfile(e.text)
 		}
 	case stopEvent:
 		if a.process == nil {
@@ -274,6 +513,10 @@ func (a *app) handle(e appEvent) bool {
 		}
 		if e.err != nil {
 			a.stopping = false
+			a.disconnectRequested = false
+			if a.owner != nil {
+				a.owner.stopFailed(a.vpnConnected)
+			}
 			a.quitting = false
 			detail := e.text
 			if detail == "" {
@@ -363,6 +606,22 @@ func box(screen tcell.Screen, x, y, width, height int, title string) {
 	text(screen, x+2, y, width-4, " "+title+" ", accentStyle)
 }
 
+func wrappedLines(value string, width int) []string {
+	var result []string
+	if width <= 0 {
+		return result
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(value, "\r", ""), "\n") {
+		runes := []rune(line)
+		for len(runes) > width {
+			result = append(result, string(runes[:width]))
+			runes = runes[width:]
+		}
+		result = append(result, string(runes))
+	}
+	return result
+}
+
 func (a *app) draw() {
 	s := a.screen
 	s.Clear()
@@ -372,7 +631,11 @@ func (a *app) draw() {
 		return
 	}
 	text(s, 1, 0, w-2, " CONNECT  |  [VPN]  Proxy  (Tab to switch)", accentStyle)
-	text(s, 1, 1, w-2, "<↑↓/j/k> Select   <Enter> Start/Stop   <q> Quit", mutedStyle)
+	reconnect := "off"
+	if a.autoReconnect {
+		reconnect = "on"
+	}
+	text(s, 1, 1, w-2, "<↑↓/j/k> Select <Enter> Start/Stop <r> Retry: "+reconnect+" <[ ]> Log <q> Quit", mutedStyle)
 	if w < 20 || h < 10 {
 		text(s, 1, 3, w-2, "Terminal too small", baseStyle)
 		s.Show()
@@ -391,13 +654,22 @@ func (a *app) draw() {
 	}
 	for i := first; i < len(a.profiles) && i < first+visible; i++ {
 		status := "idle"
+		if a.shared.Profile == a.profiles[i] {
+			status = a.shared.State
+			if a.process == nil {
+				status += " (other terminal)"
+			}
+		}
+		if a.reconnectPending && a.profiles[i] == a.activeName {
+			status = "retrying"
+		}
 		if a.process != nil && a.profiles[i] == a.activeName {
-			status = "running"
+			status = "starting"
+			if a.vpnConnected {
+				status = "connected"
+			}
 			if a.stopping {
 				status = "stopping"
-			}
-			if len(a.profiles) == 0 {
-				text(s, 2, 5, w-4, "No VPN profiles found.", mutedStyle)
 			}
 		}
 		style := baseStyle
@@ -406,17 +678,28 @@ func (a *app) draw() {
 		}
 		text(s, 2, 5+i-first, w-4, fmt.Sprintf("%-28s %s", a.profiles[i], status), style)
 	}
+	if len(a.profiles) == 0 {
+		text(s, 2, 5, w-4, "No VPN profiles found.", mutedStyle)
+	}
 	logY := 3 + tableHeight
 	logHeight := h - logY - 1
 	box(s, 0, logY, w, logHeight, "OpenConnect log")
-	lines := strings.Split(strings.ReplaceAll(a.log, "\r", ""), "\n")
+	lines := wrappedLines(a.log, w-4)
 	available := logHeight - 2
 	if available > 0 {
-		firstLine := len(lines) - available
+		maxScroll := len(lines) - available
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		if a.logScroll > maxScroll {
+			a.logScroll = maxScroll
+		}
+		end := len(lines) - a.logScroll
+		firstLine := end - available
 		if firstLine < 0 {
 			firstLine = 0
 		}
-		for i, line := range lines[firstLine:] {
+		for i, line := range lines[firstLine:end] {
 			text(s, 2, logY+1+i, w-4, line, baseStyle)
 		}
 	}
@@ -498,6 +781,22 @@ func (a *app) proxyFormKey(ev *tcell.EventKey) {
 
 func (a *app) run(initial string) error {
 	defer close(a.done)
+	if a.coordinator.dir == "" {
+		a.coordinator.dir = filepath.Join(a.profileDir, ".connect-runtime")
+	}
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			status, err := a.coordinator.status()
+			a.emit(appEvent{kind: sharedStatusEvent, status: status, err: err})
+			select {
+			case <-ticker.C:
+			case <-a.done:
+				return
+			}
+		}
+	}()
 	if initial != "" {
 		for i, name := range a.profiles {
 			if name == initial {
@@ -505,7 +804,7 @@ func (a *app) run(initial string) error {
 				break
 			}
 		}
-		a.start()
+		a.activateSelected(false)
 	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -571,6 +870,15 @@ func (a *app) run(initial string) error {
 				}
 			}
 		case *tcell.EventKey:
+			if a.switchTarget != "" && ev.Key() != tcell.KeyCtrlC {
+				if ev.Rune() == 'y' || ev.Rune() == 'Y' {
+					a.confirmSwitch()
+				} else if ev.Rune() == 'n' || ev.Rune() == 'N' || ev.Key() == tcell.KeyEscape {
+					a.switchTarget = ""
+					a.message = "Profile switch cancelled."
+				}
+				continue
+			}
 			if a.proxyForm != 0 && ev.Key() != tcell.KeyCtrlC {
 				a.proxyFormKey(ev)
 				continue
@@ -582,6 +890,20 @@ func (a *app) run(initial string) error {
 				}
 			case ev.Key() == tcell.KeyTab:
 				a.tab = 1 - a.tab
+			case a.tab == 0 && (ev.Rune() == 'r' || ev.Rune() == 'R'):
+				a.autoReconnect = !a.autoReconnect
+				if !a.autoReconnect {
+					a.cancelReconnect()
+					a.message = "Automatic reconnect off."
+				} else {
+					a.message = "Automatic reconnect on for this session."
+				}
+			case a.tab == 0 && ev.Rune() == '[':
+				a.logScroll++
+			case a.tab == 0 && ev.Rune() == ']':
+				if a.logScroll > 0 {
+					a.logScroll--
+				}
 			case a.tab == 1 && (ev.Key() == tcell.KeyEnter || ev.Rune() == 'n'):
 				if a.proxyStop != nil {
 					a.stopProxy()
@@ -591,14 +913,15 @@ func (a *app) run(initial string) error {
 					a.message = "Enter SSH server."
 				}
 			case a.tab == 0 && ev.Key() == tcell.KeyEnter:
-				if a.process == nil {
-					a.start()
+				if a.reconnectPending {
+					a.cancelReconnect()
+					a.message = "Reconnect cancelled."
 				} else {
-					a.stop(false)
+					a.activateSelected(true)
 				}
-			case a.tab == 0 && a.process == nil && len(a.profiles) > 0 && (ev.Key() == tcell.KeyUp || ev.Rune() == 'k'):
+			case a.tab == 0 && !a.reconnectPending && !a.switching && len(a.profiles) > 0 && (ev.Key() == tcell.KeyUp || ev.Rune() == 'k'):
 				a.selected = (a.selected + len(a.profiles) - 1) % len(a.profiles)
-			case a.tab == 0 && a.process == nil && len(a.profiles) > 0 && (ev.Key() == tcell.KeyDown || ev.Rune() == 'j'):
+			case a.tab == 0 && !a.reconnectPending && !a.switching && len(a.profiles) > 0 && (ev.Key() == tcell.KeyDown || ev.Rune() == 'j'):
 				a.selected = (a.selected + 1) % len(a.profiles)
 			}
 		}
@@ -652,13 +975,14 @@ func run(args []string, out io.Writer) error {
 		screen: screen, profileDir: dir, profiles: profiles,
 		message: "Select a profile and press Enter.",
 		events:  make(chan appEvent, 128), done: make(chan struct{}),
+		coordinator: coordinator{dir: filepath.Join(dir, ".connect-runtime")},
 	}
 	return a.run(initial)
 }
 
 func main() {
-	if len(os.Args) == 3 && os.Args[1] == "--internal-supervise" {
-		if err := supervise(os.Args[2], os.Stdin, os.Stdout, os.Stderr); err != nil {
+	if len(os.Args) == 4 && os.Args[1] == "--internal-supervise" {
+		if err := supervise(os.Args[2], os.Args[3], os.Stdin, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, "connect supervisor:", err)
 			os.Exit(1)
 		}

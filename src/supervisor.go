@@ -17,7 +17,7 @@ type supervisorRequest struct {
 	Stop     bool   `json:"stop,omitempty"`
 }
 
-func supervise(config string, input io.Reader, output, errorOutput io.Writer) error {
+func supervise(config, guardPath string, input io.Reader, output, errorOutput io.Writer) error {
 	decoder := json.NewDecoder(input)
 	var initial supervisorRequest
 	if err := decoder.Decode(&initial); err != nil {
@@ -26,7 +26,16 @@ func supervise(config string, input io.Reader, output, errorOutput io.Writer) er
 	if initial.Stop {
 		return errors.New("invalid initial request")
 	}
-	cmd := exec.Command("openconnect", "--config", config, "--passwd-on-stdin")
+	guard, err := openLock(guardPath, false)
+	if err != nil {
+		return fmt.Errorf("open VPN guard: %w", err)
+	}
+	defer guard.Close()
+	if err := lockFile(guard); err != nil {
+		return fmt.Errorf("another VPN is still active: %w", err)
+	}
+	cmd := exec.Command("openconnect", "--config", config, "--passwd-on-stdin", "--non-inter")
+	cmd.ExtraFiles = []*os.File{guard}
 	cmd.Stdin = bytes.NewReader(initial.Password)
 	cmd.Stdout = output
 	cmd.Stderr = errorOutput
