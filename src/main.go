@@ -64,10 +64,10 @@ type app struct {
 	proxyStop           chan struct{}
 	proxyID             int
 	proxyState          string
+	proxyAddr           string
 	proxyLog            string
 	proxyHost           string
-	proxyURL            string
-	proxyForm           int
+	proxyForm           bool
 	autoReconnect       bool
 	reconnectPending    bool
 	reconnectAttempts   int
@@ -126,7 +126,7 @@ func (w proxyEventWriter) Write(p []byte) (int, error) {
 }
 
 func (a *app) startProxy() {
-	if err := validateProxyInput(a.proxyHost, a.proxyURL); err != nil {
+	if err := validateProxyInput(a.proxyHost); err != nil {
 		a.message = err.Error()
 		return
 	}
@@ -135,12 +135,13 @@ func (a *app) startProxy() {
 	stop := make(chan struct{})
 	a.proxyStop = stop
 	a.proxyState = "starting"
+	a.proxyAddr = ""
 	a.proxyLog = ""
-	a.proxyForm = 0
+	a.proxyForm = false
 	a.message = "Starting SSH proxy..."
-	host, target := a.proxyHost, a.proxyURL
+	host := a.proxyHost
 	go func() {
-		err := runProxy(host, target, stop, proxyEventWriter{app: a, id: id}, func(port int) {
+		err := runProxy(host, stop, proxyEventWriter{app: a, id: id}, func(port int) {
 			a.emit(appEvent{kind: proxyReadyEvent, id: id, text: fmt.Sprintf("127.0.0.1:%d", port)})
 		})
 		a.emit(appEvent{kind: proxyExitEvent, id: id, err: err})
@@ -150,7 +151,7 @@ func (a *app) startProxy() {
 func (a *app) stopProxy() {
 	if a.proxyStop != nil && a.proxyState != "stopping" {
 		a.proxyState = "stopping"
-		a.message = "Stopping proxy and Firefox..."
+		a.message = "Stopping SSH proxy..."
 		close(a.proxyStop)
 	}
 }
@@ -549,11 +550,13 @@ func (a *app) handle(e appEvent) bool {
 	case proxyReadyEvent:
 		if a.proxyState != "stopping" {
 			a.proxyState = "running"
-			a.message = "SOCKS proxy listening on " + e.text
+			a.proxyAddr = e.text
+			a.message = "SOCKS5 proxy ready. Configure your browser and DNS manually; Enter stops the tunnel."
 		}
 	case proxyExitEvent:
 		a.proxyStop = nil
 		a.proxyState = ""
+		a.proxyAddr = ""
 		if e.err != nil {
 			a.message = "Proxy stopped: " + e.err.Error()
 			a.quitting = false
@@ -724,17 +727,14 @@ func (a *app) drawProxy() {
 	}
 	text(s, 2, 4, w-4, "Status: "+state, baseStyle)
 	text(s, 2, 5, w-4, "SSH server: "+a.proxyHost, baseStyle)
-	text(s, 2, 6, w-4, "URL (optional): "+a.proxyURL, baseStyle)
-	if a.proxyForm != 0 {
-		prompt := "Enter SSH host or user@host; Enter to continue, Esc to cancel"
-		if a.proxyForm == 2 {
-			prompt = "Enter URL or leave blank; Enter to start, Esc to cancel"
-		}
-		text(s, 2, 7, w-4, prompt, accentStyle)
+	if a.proxyForm {
+		text(s, 2, 7, w-4, "Enter SSH host or user@host; Enter to start, Esc to cancel", accentStyle)
+	} else if a.proxyAddr != "" {
+		text(s, 2, 6, w-4, "SOCKS5: "+a.proxyAddr+" (configure browser manually)", accentStyle)
 	}
 	logY := 9
 	logHeight := h - logY - 1
-	box(s, 0, logY, w, logHeight, "SSH / Firefox log")
+	box(s, 0, logY, w, logHeight, "SSH log")
 	lines := strings.Split(strings.ReplaceAll(a.proxyLog, "\r", ""), "\n")
 	available := logHeight - 2
 	if available > 0 {
@@ -752,23 +752,12 @@ func (a *app) drawProxy() {
 
 func (a *app) proxyFormKey(ev *tcell.EventKey) {
 	field := &a.proxyHost
-	if a.proxyForm == 2 {
-		field = &a.proxyURL
-	}
 	switch ev.Key() {
 	case tcell.KeyEscape:
-		a.proxyForm = 0
+		a.proxyForm = false
 		a.message = "Proxy setup cancelled."
 	case tcell.KeyEnter:
-		if a.proxyForm == 1 {
-			if err := validateProxyInput(a.proxyHost, ""); err != nil {
-				a.message = err.Error()
-			} else {
-				a.proxyForm = 2
-			}
-		} else {
-			a.startProxy()
-		}
+		a.startProxy()
 	case tcell.KeyBackspace, tcell.KeyBackspace2:
 		if len(*field) > 0 {
 			_, size := utf8.DecodeLastRuneInString(*field)
@@ -879,7 +868,7 @@ func (a *app) run(initial string) error {
 				}
 				continue
 			}
-			if a.proxyForm != 0 && ev.Key() != tcell.KeyCtrlC {
+			if a.proxyForm && ev.Key() != tcell.KeyCtrlC {
 				a.proxyFormKey(ev)
 				continue
 			}
@@ -908,8 +897,8 @@ func (a *app) run(initial string) error {
 				if a.proxyStop != nil {
 					a.stopProxy()
 				} else {
-					a.proxyHost, a.proxyURL = "", ""
-					a.proxyForm = 1
+					a.proxyHost = ""
+					a.proxyForm = true
 					a.message = "Enter SSH server."
 				}
 			case a.tab == 0 && ev.Key() == tcell.KeyEnter:

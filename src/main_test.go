@@ -39,6 +39,10 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "authentication failed")
 			os.Exit(1)
 		}
+		if os.Getenv("CONNECT_SSH_PORT_IN_USE") == "1" {
+			fmt.Fprintln(os.Stderr, "bind [127.0.0.1]:1080: Address already in use")
+			os.Exit(1)
+		}
 		signals := make(chan os.Signal, 1)
 		signal.Notify(signals, syscall.SIGTERM)
 		args, _ := json.Marshal(os.Args[1:])
@@ -51,23 +55,28 @@ func TestMain(m *testing.M) {
 		os.Remove(filepath.Join(dir, "ssh-running"))
 		os.Exit(0)
 	}
-	if os.Getenv("CONNECT_TEST_HELPER") == "1" && filepath.Base(os.Args[0]) == "firefox" {
+	if os.Getenv("CONNECT_TEST_HELPER") == "1" && filepath.Base(os.Args[0]) == "osascript" {
+		if os.Getenv("CONNECT_BROWSER_LOOKUP_FAIL") == "1" {
+			fmt.Fprintln(os.Stderr, "browser lookup failed")
+			os.Exit(1)
+		}
+		args, _ := json.Marshal(os.Args[1:])
+		if err := os.WriteFile(filepath.Join(os.Getenv("CONNECT_PROXY_TEST_DIR"), "lookup-args"), args, 0600); err != nil {
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, "/Applications/Example Browser.app")
+		os.Exit(0)
+	}
+	if os.Getenv("CONNECT_TEST_HELPER") == "1" && filepath.Base(os.Args[0]) == "open" {
 		dir := os.Getenv("CONNECT_PROXY_TEST_DIR")
 		args, _ := json.Marshal(os.Args[1:])
-		if len(os.Args) != 5 {
+		if os.WriteFile(filepath.Join(dir, "open-args"), args, 0600) != nil {
 			os.Exit(1)
 		}
-		signals := make(chan os.Signal, 1)
-		signal.Notify(signals, syscall.SIGTERM)
-		prefs, err := os.ReadFile(filepath.Join(os.Args[3], "user.js"))
-		if err != nil || os.WriteFile(filepath.Join(dir, "firefox-prefs"), prefs, 0600) != nil ||
-			os.WriteFile(filepath.Join(dir, "firefox-args"), args, 0600) != nil {
+		if os.Getenv("CONNECT_OPEN_FAIL") == "1" {
+			fmt.Fprintln(os.Stderr, "browser launch failed")
 			os.Exit(1)
 		}
-		if os.Getenv("CONNECT_FIREFOX_EXIT") == "1" {
-			os.Exit(0)
-		}
-		<-signals
 		os.Exit(0)
 	}
 	if filepath.Base(os.Args[0]) == "sudo" && os.Getenv("CONNECT_TEST_HELPER") == "1" {
@@ -319,7 +328,7 @@ func TestQuitStopsVPNAndProxy(t *testing.T) {
 	a.startProxy()
 	a.handle(nextEvent(t, a, proxyReadyEvent))
 	if a.proxyState != "running" || a.process == nil {
-		t.Fatalf("expected both connections running: proxy=%s, VPN=%v", a.proxyState, a.process)
+		t.Fatalf("expected both connections running: proxy=%s, VPN active=%t", a.proxyState, a.process != nil)
 	}
 	if a.quit() {
 		t.Fatal("quit returned before connections stopped")

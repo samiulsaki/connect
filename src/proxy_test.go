@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,7 +22,7 @@ func setupProxyHelpers(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"ssh", "firefox"} {
+	for _, name := range []string{"ssh", "osascript", "open"} {
 		if err := os.Symlink(executable, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +61,7 @@ func TestProxySessionLifecycle(t *testing.T) {
 	ready := make(chan int, 1)
 	result := make(chan error, 1)
 	go func() {
-		result <- runProxy("example", "", stop, io.Discard, func(port int) { ready <- port })
+		result <- runProxy("example", stop, io.Discard, func(port int) { ready <- port })
 	}()
 	var port int
 	select {
@@ -70,24 +71,38 @@ func TestProxySessionLifecycle(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("proxy did not start")
 	}
-	var args []string
-	if err := json.Unmarshal(waitForFile(t, filepath.Join(dir, "firefox-args")), &args); err != nil {
-		t.Fatal(err)
+	if port != 1080 {
+		t.Fatalf("proxy port = %d, want 1080", port)
 	}
-	if len(args) != 4 || args[0] != "--no-remote" || args[1] != "--profile" || args[3] != "about:blank" {
-		t.Fatalf("unexpected Firefox arguments: %q", args)
-	}
-	profile := args[2]
-	prefs := string(waitForFile(t, filepath.Join(dir, "firefox-prefs")))
-	if !strings.Contains(prefs, `user_pref("network.proxy.socks_port", `+strconv.Itoa(port)+`);`) ||
-		!strings.Contains(prefs, `user_pref("network.proxy.socks_remote_dns", true);`) {
-		t.Fatalf("unexpected Firefox proxy settings: %s", prefs)
+	for _, file := range []string{"open-args", "lookup-args"} {
+		if _, err := os.Stat(filepath.Join(dir, file)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("proxy unexpectedly invoked browser command %s: %v", file, err)
+		}
 	}
 	sshArgs := string(waitForFile(t, filepath.Join(dir, "ssh-args")))
 	for _, want := range []string{"BatchMode=yes", "ExitOnForwardFailure=yes", "ControlPersist=no", "127.0.0.1:" + strconv.Itoa(port)} {
 		if !strings.Contains(sshArgs, want) {
 			t.Errorf("SSH args missing %q: %s", want, sshArgs)
 		}
+	}
+	var sshArgList []string
+	if err := json.Unmarshal([]byte(sshArgs), &sshArgList); err != nil {
+		t.Fatal(err)
+	}
+	socket := ""
+	for i := 0; i+1 < len(sshArgList); i++ {
+		if sshArgList[i] == "-S" {
+			socket = sshArgList[i+1]
+			break
+		}
+	}
+	if socket == "" {
+		t.Fatal("SSH control socket not configured")
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("proxy stopped unexpectedly: %v", err)
+	default:
 	}
 	close(stop)
 	select {
@@ -98,64 +113,53 @@ func TestProxySessionLifecycle(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("proxy did not stop")
 	}
-	if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("temporary profile still exists: %v", err)
+	if _, err := os.Stat(filepath.Dir(socket)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary SSH directory still exists: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ssh-running")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("SSH helper still running: %v", err)
 	}
 }
 
+func TestProxyPortInUse(t *testing.T) {
+	setupProxyHelpers(t)
+	t.Setenv("CONNECT_SSH_PORT_IN_USE", "1")
+	var output bytes.Buffer
+	err := runProxy("example", make(chan struct{}), &output, func(int) {
+		t.Error("proxy reported ready while its port was in use")
+	})
+	if err == nil || !strings.Contains(output.String(), "Address already in use") {
+		t.Fatalf("expected the port conflict in the SSH log: err=%v, log=%q", err, output.String())
+	}
+}
+
 func TestProxyFailureAndInputValidation(t *testing.T) {
 	for _, tc := range []struct {
-		host, target string
-		valid        bool
+		host  string
+		valid bool
 	}{
-		{"", "", false},
-		{"-bad", "", false},
-		{"user@host", "example.com", false},
-		{"user@host", "https://example.com/path", true},
-		{"host-alias", "", true},
+		{"", false},
+		{"-bad", false},
+		{"user@host", true},
+		{"host-alias", true},
 	} {
-		err := validateProxyInput(tc.host, tc.target)
+		err := validateProxyInput(tc.host)
 		if (err == nil) != tc.valid {
-			t.Errorf("validateProxyInput(%q, %q) = %v", tc.host, tc.target, err)
+			t.Errorf("validateProxyInput(%q) = %v", tc.host, err)
 		}
 
 	}
 	dir := setupProxyHelpers(t)
 	t.Setenv("CONNECT_SSH_FAIL", "1")
-	err := runProxy("example", "", make(chan struct{}), io.Discard, func(int) {
+	err := runProxy("example", make(chan struct{}), io.Discard, func(int) {
 		t.Error("failed SSH tunnel was reported ready")
 	})
 	if err == nil || !strings.Contains(err.Error(), "SSH tunnel failed") {
 		t.Fatalf("expected SSH startup failure, got %v", err)
 	}
 
-	if _, err := os.Stat(filepath.Join(dir, "firefox-args")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("Firefox started despite SSH failure: %v", err)
-	}
-}
-
-func TestClosingFirefoxStopsProxy(t *testing.T) {
-	dir := setupProxyHelpers(t)
-	t.Setenv("CONNECT_FIREFOX_EXIT", "1")
-	ready := false
-	err := runProxy("example", "https://example.com/path", make(chan struct{}), io.Discard, func(int) {
-		ready = true
-	})
-	if err != nil || !ready {
-		t.Fatalf("proxy session failed: ready=%v, error=%v", ready, err)
-	}
-	var args []string
-	if err := json.Unmarshal(waitForFile(t, filepath.Join(dir, "firefox-args")), &args); err != nil {
-		t.Fatal(err)
-	}
-	if len(args) != 4 || args[3] != "https://example.com/path" {
-		t.Fatalf("URL not passed to Firefox: %q", args)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "ssh-running")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("SSH helper still running: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "open-args")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("browser started despite SSH failure: %v", err)
 	}
 }
 
@@ -207,21 +211,18 @@ func TestProxyTabWithoutVPNProfiles(t *testing.T) {
 		send(tcell.KeyRune, r)
 	}
 	send(tcell.KeyEnter, 0)
-	for _, r := range "https://example.com" {
-		send(tcell.KeyRune, r)
-	}
-	send(tcell.KeyEnter, 0)
-	var args []string
-	if err := json.Unmarshal(waitForFile(t, filepath.Join(dir, "firefox-args")), &args); err != nil {
-		t.Fatal(err)
-	}
-	if len(args) != 4 || args[3] != "https://example.com" {
-		t.Fatalf("unexpected Firefox arguments: %q", args)
+	waitForScreen(t, screen, "SOCKS5:")
+	for _, file := range []string{"open-args", "lookup-args"} {
+		if _, err := os.Stat(filepath.Join(dir, file)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("proxy unexpectedly invoked browser command %s: %v", file, err)
+		}
 	}
 	sshArgs := string(waitForFile(t, filepath.Join(dir, "ssh-args")))
 	if !strings.Contains(sshArgs, "qa@host") {
 		t.Fatalf("SSH host not passed: %s", sshArgs)
 	}
+	send(tcell.KeyEnter, 0)
+	waitForScreen(t, screen, "Proxy stopped.")
 	send(tcell.KeyRune, 'q')
 	select {
 	case err := <-result:
